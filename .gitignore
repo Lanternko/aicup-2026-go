@@ -1,0 +1,10 @@
+data/
+*.sgf
+*.zip
+__pycache__/
+.venv/
+.ipynb_checkpoints/
+*.pt
+*.ckpt
+submissions/
+.env
