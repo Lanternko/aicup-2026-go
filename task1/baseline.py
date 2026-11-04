@@ -1,14 +1,15 @@
 """Task 1 baseline: hand-crafted per-game vectors, mean per player, cosine retrieval.
 
     python -m task1.baseline eval                # offline table on the held-out folds
-    python -m task1.baseline predict [--rerank]  # writes data/submissions/task1_<name>.csv
+    python -m task1.baseline predict [--tau T] [--assign]  # writes data/submissions/task1_<name>*.csv
 
 Game vector = [z-scored scalars | opening heat-map (first 20 own moves) | sqrt of the
 normalised all-moves heat-map], each block scaled by a weight. Methods:
   raw  cosine on the centred mean vectors;
   lda  PCA + LDA fitted on train players (within-player whitening), then the same cosine.
-``--rerank`` applies a dual softmax over the question x candidate matrix, which helps only if
-each candidate is the answer to about one question (assumed, not confirmed, for the test).
+``--tau`` applies a dual softmax over the question x candidate matrix and ``--assign`` puts the
+Hungarian one-to-one match at rank 1; both help only if each candidate is the answer to exactly
+one question (assumed, not confirmed, for the test).
 """
 from __future__ import annotations
 
@@ -108,6 +109,19 @@ def dual_softmax(S: np.ndarray, tau: float) -> np.ndarray:
     return np.log(pa + 1e-30) + np.log(pb + 1e-30)
 
 
+def assign_rerank(S: np.ndarray, tau: float = 0.02) -> np.ndarray:
+    """Global one-to-one assignment (Hungarian on S) forced to rank 1; ranks 2-5 by dual softmax.
+
+    Only valid if each candidate answers exactly one question (assumed for the test, supported by
+    the top-1 statistics but not confirmed). Needs a square matrix.
+    """
+    from scipy.optimize import linear_sum_assignment
+    D = dual_softmax(S, tau)
+    r, c = linear_sum_assignment(-S)
+    D[r, c] = D.max() + 1.0
+    return D
+
+
 METHODS = {
     "raw": dict(method="raw"),
     "raw_scal": dict(method="raw", w=(1, 0, 0)),
@@ -146,6 +160,7 @@ def run_eval(names: list[str], taus=(0.02, 0.05, 0.1)):
             r = {"plain": E.report(S, fold)}
             for t in taus:
                 r[f"dual{t}"] = E.report(dual_softmax(S, t), fold)
+            r["assign"] = E.report(assign_rerank(S), fold)
             res.append(r)
         for variant in res[0]:
             agg = {k: np.mean([r[variant][k] for r in res]) for k in res[0][variant]}
@@ -159,21 +174,24 @@ def run_eval(names: list[str], taus=(0.02, 0.05, 0.1)):
         print(df)
 
 
-def run_predict(name: str, tau: float | None):
+def run_predict(name: str, tau: float | None, assign: bool = False):
     g = E.load_train_black()
     model = fit_model(METHODS[name], g)
     rows = []
     for split in ("public", "private"):
         fold = E.test_fold(split)
         S = cosine_scores(fold, model(fold.cand), model(fold.query))
-        if tau:
+        if assign:
+            S = assign_rerank(S, tau or 0.02)
+        elif tau:
             S = dual_softmax(S, tau)
         for q, top in zip(fold.question_ids, E.top5(S)):
             rows.append([q] + [fold.cand_ids[i] for i in top])
     sub = pd.DataFrame(rows, columns=["question_id"] + [f"top_{i}" for i in range(1, 6)])
     validate(sub)
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    out = OUT_DIR / f"task1_{name}{'_dual' + str(tau) if tau else ''}.csv"
+    suffix = "_assign" if assign else (f"_dual{tau}" if tau else "")
+    out = OUT_DIR / f"task1_{name}{suffix}.csv"
     sub.to_csv(out, index=False)
     print(f"wrote {out} ({len(sub)} rows)")
 
@@ -195,8 +213,9 @@ if __name__ == "__main__":
     ap.add_argument("--methods", nargs="+", default=list(METHODS))
     ap.add_argument("--method", default="lda")
     ap.add_argument("--tau", type=float)
+    ap.add_argument("--assign", action="store_true", help="Hungarian one-to-one re-rank")
     a = ap.parse_args()
     if a.cmd == "eval":
         run_eval(a.methods)
     else:
-        run_predict(a.method, a.tau)
+        run_predict(a.method, a.tau, a.assign)
