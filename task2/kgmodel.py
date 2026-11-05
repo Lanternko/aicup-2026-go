@@ -30,7 +30,8 @@ PHASES = ((0, 40), (40, 100), (100, 180))
 
 def load_parts(kind: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     rows, feat, nt = [], [], []
-    for f in sorted(glob.glob(str(KG_DIR / f"chunk_{kind}_*.npz"))):
+    # "train" also picks up the later batches (chunk_train2_*)
+    for f in sorted(glob.glob(str(KG_DIR / f"chunk_{kind}*_*.npz"))):
         z = np.load(f)
         rows.append(z["rows"]), feat.append(z["feat"].astype(np.float32)), nt.append(z["n_turns"])
     return np.concatenate(rows), np.concatenate(feat), np.concatenate(nt)
