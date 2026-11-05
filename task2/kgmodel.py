@@ -24,6 +24,7 @@ from .baseline import OUT_DIR, PROBS_DIR, TEMPS, aggregate, validate
 
 KG_DIR = Path("data/kg")
 SEQ = Path("data/seq/task2_seq.npz")
+SEQ_LOGP = Path("data/runs/r1/logp.npz")
 PHASES = ((0, 40), (40, 100), (100, 180))
 
 
@@ -101,8 +102,9 @@ def run_eval():
     clf = fit(Xtr, seq["label"][tr_rows])
     print(f"HGB: {clf.n_iter_} iters on {len(tr_rows)} games")
     # validation questions restricted to the analysed ones
-    vq = np.flatnonzero(np.isin(np.arange(len(seq["val_truth"])), np.unique(
-        seq["val_owner"][np.isin(seq["val_rows"], va_rows)])))
+    # (a game can belong to several questions, so keep questions whose games were all analysed)
+    done = pd.Series(np.isin(seq["val_rows"], va_rows)).groupby(seq["val_owner"]).all()
+    vq = done.index[done.to_numpy()].to_numpy()
     pos = {r: i for i, r in enumerate(va_rows)}
     keep = np.isin(seq["val_owner"], vq)
     rows_q, owner = seq["val_rows"][keep], seq["val_owner"][keep]
@@ -120,13 +122,17 @@ def run_eval():
         print(f"T={T:>2}: " + " ".join(f"{k} {v:.3f}" for k, v in r.items()))
 
 
-def run_predict(T: float):
+def run_predict(T: float, seq_w: float = 0.0):
     seq = np.load(SEQ)
     X = np.vstack([build(k, seq)[1] for k in ("train", "val")])
     y = np.concatenate([seq["label"][build(k, seq)[0]] for k in ("train", "val")])
     clf = fit(X, y)
     te_rows, Xte = build("test", seq)
     lp_all = np.log(np.clip(clf.predict_proba(Xte), 1e-6, 1))
+    if seq_w > 0:  # add the sequence model's per-game log-probs (rankseq logp.npz)
+        r = np.load(SEQ_LOGP)
+        pos = {x: i for i, x in enumerate(r["test_rows"])}
+        lp_all = lp_all + seq_w * r["test_logp"][[pos[x] for x in te_rows]]
     out = []
     for gid, split in ((2, "public"), (3, "private")):
         m = seq["group"][te_rows] == gid
@@ -137,7 +143,7 @@ def run_predict(T: float):
         out += [(q, E.RANKS[p]) for q, p in zip(qids, pred)]
     sub = pd.DataFrame(out, columns=["question_id", "pred_rank"])
     validate(sub)
-    path = OUT_DIR / f"task2_kg_T{T:g}.csv"
+    path = OUT_DIR / f"task2_kg_T{T:g}_w{seq_w:g}.csv"
     sub.to_csv(path, index=False)
     print(f"wrote {path}\n{sub.pred_rank.value_counts().reindex(E.RANKS).to_dict()}")
 
@@ -145,6 +151,7 @@ def run_predict(T: float):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", choices=["eval", "predict"])
-    ap.add_argument("--T", type=float, default=3)
+    ap.add_argument("--T", type=float, default=8)
+    ap.add_argument("--seq_w", type=float, default=0.0, help="weight of the sequence model log-probs")
     a = ap.parse_args()
-    run_eval() if a.cmd == "eval" else run_predict(a.T)
+    run_eval() if a.cmd == "eval" else run_predict(a.T, a.seq_w)
