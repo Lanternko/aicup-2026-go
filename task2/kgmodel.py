@@ -133,17 +133,19 @@ def run_eval():
         print(f"T={T:>2}: " + " ".join(f"{k} {v:.3f}" for k, v in r.items()))
 
 
-def run_predict(T: float, seq_w: float = 0.0):
+def run_predict(T: float, seq_w: float = 0.0, kg_w: float = 1.0, add: tuple = (), name: str = ""):
+    """add: (logp.npz path, weight) pairs of other per-game models (rankseq / boardnet layout)."""
     seq = np.load(SEQ)
     X = np.vstack([build(k, seq)[1] for k in ("train", "val")])
     y = np.concatenate([seq["label"][build(k, seq)[0]] for k in ("train", "val")])
     clf = fit(X, y)
     te_rows, Xte = build("test", seq)
-    lp_all = np.log(np.clip(clf.predict_proba(Xte), 1e-6, 1))
-    if seq_w > 0:  # add the sequence model's per-game log-probs (rankseq logp.npz)
-        r = np.load(SEQ_LOGP)
-        pos = {x: i for i, x in enumerate(r["test_rows"])}
-        lp_all = lp_all + seq_w * r["test_logp"][[pos[x] for x in te_rows]]
+    lp_all = kg_w * np.log(np.clip(clf.predict_proba(Xte), 1e-6, 1))
+    for path, w in ((SEQ_LOGP, seq_w),) + tuple(add):
+        if w > 0:  # add another model's per-game log-probs
+            r = np.load(path)
+            pos = {x: i for i, x in enumerate(r["test_rows"])}
+            lp_all = lp_all + w * r["test_logp"][[pos[x] for x in te_rows]]
     out = []
     for gid, split in ((2, "public"), (3, "private")):
         m = seq["group"][te_rows] == gid
@@ -154,7 +156,7 @@ def run_predict(T: float, seq_w: float = 0.0):
         out += [(q, E.RANKS[p]) for q, p in zip(qids, pred)]
     sub = pd.DataFrame(out, columns=["question_id", "pred_rank"])
     validate(sub)
-    path = OUT_DIR / f"task2_{'kg2' if USE_KG2 else 'kg'}_T{T:g}_w{seq_w:g}.csv"
+    path = OUT_DIR / (f"task2_{name}.csv" if name else f"task2_{'kg2' if USE_KG2 else 'kg'}_T{T:g}_w{seq_w:g}.csv")
     sub.to_csv(path, index=False)
     print(f"wrote {path}\n{sub.pred_rank.value_counts().reindex(E.RANKS).to_dict()}")
 
@@ -165,6 +167,10 @@ if __name__ == "__main__":
     ap.add_argument("--T", type=float, default=8)
     ap.add_argument("--seq_w", type=float, default=0.0, help="weight of the sequence model log-probs")
     ap.add_argument("--kg2", action="store_true", help="add the extra human-SL profiles from data/kg2")
+    ap.add_argument("--kg_w", type=float, default=1.0, help="weight of this model's own log-probs")
+    ap.add_argument("--add", nargs="*", default=[], help="other models as path:weight (logp.npz with test_rows)")
+    ap.add_argument("--name", default="", help="submission file name (task2_<name>.csv)")
     a = ap.parse_args()
     USE_KG2 = a.kg2
-    run_eval() if a.cmd == "eval" else run_predict(a.T, a.seq_w)
+    add = tuple((Path(x.rsplit(":", 1)[0]), float(x.rsplit(":", 1)[1])) for x in a.add)
+    run_eval() if a.cmd == "eval" else run_predict(a.T, a.seq_w, a.kg_w, add, a.name)
