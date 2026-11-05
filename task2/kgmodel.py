@@ -1,0 +1,150 @@
+"""Rank model on KataGo per-move features (``task2.kgfeat`` output copied to ``data/kg/``).
+
+    python -m task2.kgmodel eval            # train on kg train games, score the validation questions
+    python -m task2.kgmodel predict --T 3   # write a submission (needs the test parts)
+
+Per game: summary statistics of the target player's moves (and the opponent's, since matchmaking
+pairs similar ranks) by game phase -- main-net log prob of the move, top-1 agreement, score loss
+(drop in scoreLead caused by the move) -- and the human-SL log likelihood at each rank profile.
+HistGradientBoosting gives p(rank | game); questions aggregate log-probs with temperature T
+(``baseline.aggregate``) and pick the expected-score maximiser.
+"""
+from __future__ import annotations
+
+import argparse
+import glob
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+from sklearn.ensemble import HistGradientBoostingClassifier
+
+from . import evalkit as E
+from .baseline import OUT_DIR, PROBS_DIR, TEMPS, aggregate, validate
+
+KG_DIR = Path("data/kg")
+SEQ = Path("data/seq/task2_seq.npz")
+PHASES = ((0, 40), (40, 100), (100, 180))
+
+
+def load_parts(kind: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    rows, feat, nt = [], [], []
+    for f in sorted(glob.glob(str(KG_DIR / f"chunk_{kind}_*.npz"))):
+        z = np.load(f)
+        rows.append(z["rows"]), feat.append(z["feat"].astype(np.float32)), nt.append(z["n_turns"])
+    return np.concatenate(rows), np.concatenate(feat), np.concatenate(nt)
+
+
+def game_features(feat: np.ndarray, n_turns: np.ndarray, black: np.ndarray, hd: np.ndarray) -> np.ndarray:
+    n, T, C = feat.shape
+    t = np.arange(T)
+    own = (t[None] % 2 == 0) == black[:, None].astype(bool)
+    valid = t[None] < n_turns[:, None]
+    # score loss of the move at t (side-to-move perspective): lead before + lead after (opponent's view)
+    lead = feat[:, :, 3]
+    loss = np.full((n, T), np.nan, np.float32)
+    loss[:, :-1] = lead[:, :-1] + lead[:, 1:]
+    loss = np.where(valid & np.roll(valid, -1, 1), loss, np.nan)
+    wr = feat[:, :, 2]
+    wloss = np.full((n, T), np.nan, np.float32)
+    wloss[:, :-1] = wr[:, :-1] - (1 - wr[:, 1:])
+    lp, top1 = feat[:, :, 0], feat[:, :, 1]
+    H = feat[:, :, 4:]
+    out = [n_turns, black, hd]
+    names = ["n_turns", "black", "hd"]
+
+    def m(x, mask):
+        x = np.where(mask, x, np.nan)
+        with np.errstate(all="ignore"):
+            return np.nanmean(x, 1)
+
+    for side, sm in (("own", own), ("opp", ~own)):
+        for a, b in PHASES + ((0, T),):
+            ph = valid & sm & (t[None] >= a) & (t[None] < b)
+            cl = np.clip(loss, -5, 30)
+            for nm, x in (("lp", lp), ("top1", top1), ("loss", cl), ("wloss", np.clip(wloss, -0.5, 1)),
+                          ("big2", (loss > 2).astype(np.float32)), ("big5", (loss > 5).astype(np.float32)),
+                          ("big10", (loss > 10).astype(np.float32))):
+                out.append(m(x, ph & ~np.isnan(loss) if nm != "lp" and nm != "top1" else ph))
+                names.append(f"{side}_{nm}_{a}_{b}")
+    for a, b in PHASES + ((0, T),):
+        ph = (valid & own & (t[None] >= a) & (t[None] < b))[:, :, None]
+        with np.errstate(all="ignore"):
+            h = np.nanmean(np.where(ph, H, np.nan), 1)
+        for k in range(H.shape[2]):
+            out.append(h[:, k]), names.append(f"hum{k}_{a}_{b}")
+            out.append(h[:, k] - np.nanmean(h, 1)), names.append(f"humrel{k}_{a}_{b}")
+    # final position: who leads (resignation / blowouts)
+    last = np.clip(n_turns - 1, 0, T - 1)
+    out.append(lead[np.arange(n), last] * np.where((last % 2 == 0) == black.astype(bool), 1, -1))
+    names.append("final_lead_own")
+    return np.stack(out, 1).astype(np.float32), names
+
+
+def build(kind: str, seq) -> tuple[np.ndarray, np.ndarray]:
+    rows, feat, nt = load_parts(kind)
+    X, _ = game_features(feat, nt, seq["black"][rows], seq["hd"][rows])
+    return rows, X
+
+
+def fit(X, y, seed=0):
+    clf = HistGradientBoostingClassifier(max_iter=500, learning_rate=0.05, max_leaf_nodes=31,
+                                         l2_regularization=1.0, early_stopping=True, validation_fraction=0.1,
+                                         n_iter_no_change=30, random_state=seed)
+    return clf.fit(X, y)
+
+
+def run_eval():
+    seq = np.load(SEQ)
+    tr_rows, Xtr = build("train", seq)
+    va_rows, Xva = build("val", seq)
+    clf = fit(Xtr, seq["label"][tr_rows])
+    print(f"HGB: {clf.n_iter_} iters on {len(tr_rows)} games")
+    # validation questions restricted to the analysed ones
+    vq = np.flatnonzero(np.isin(np.arange(len(seq["val_truth"])), np.unique(
+        seq["val_owner"][np.isin(seq["val_rows"], va_rows)])))
+    pos = {r: i for i, r in enumerate(va_rows)}
+    keep = np.isin(seq["val_owner"], vq)
+    rows_q, owner = seq["val_rows"][keep], seq["val_owner"][keep]
+    remap = {q: i for i, q in enumerate(vq)}
+    owner = np.array([remap[o] for o in owner])
+    logp = np.log(np.clip(clf.predict_proba(Xva[[pos[r] for r in rows_q]]), 1e-6, 1))
+    truth, sizes = seq["val_truth"][vq], seq["val_sizes"][vq]
+    gtruth = truth[owner]
+    print(f"{len(vq)} questions; per-game acc {np.mean(logp.argmax(1) == gtruth):.3f}, "
+          f"within1 {np.mean(np.abs(logp.argmax(1) - gtruth) <= 1):.3f}")
+    PROBS_DIR.mkdir(parents=True, exist_ok=True)
+    np.savez(PROBS_DIR / "kg_val.npz", logp=logp.astype(np.float32), owner=owner, truth=truth, sizes=sizes, q=vq)
+    for T in TEMPS:
+        r = E.report(E.decide(aggregate(logp, owner, len(vq), T)), truth, sizes)
+        print(f"T={T:>2}: " + " ".join(f"{k} {v:.3f}" for k, v in r.items()))
+
+
+def run_predict(T: float):
+    seq = np.load(SEQ)
+    X = np.vstack([build(k, seq)[1] for k in ("train", "val")])
+    y = np.concatenate([seq["label"][build(k, seq)[0]] for k in ("train", "val")])
+    clf = fit(X, y)
+    te_rows, Xte = build("test", seq)
+    lp_all = np.log(np.clip(clf.predict_proba(Xte), 1e-6, 1))
+    out = []
+    for gid, split in ((2, "public"), (3, "private")):
+        m = seq["group"][te_rows] == gid
+        owner = seq["test_owner"][te_rows[m]]
+        qids = list(dict.fromkeys(pd.read_csv(f"data/test/task2/long/queries_{split}.csv").player_id))
+        np.savez(PROBS_DIR / f"kg_{split}.npz", logp=lp_all[m].astype(np.float32), owner=owner)
+        pred = E.decide(aggregate(lp_all[m], owner, len(qids), T))
+        out += [(q, E.RANKS[p]) for q, p in zip(qids, pred)]
+    sub = pd.DataFrame(out, columns=["question_id", "pred_rank"])
+    validate(sub)
+    path = OUT_DIR / f"task2_kg_T{T:g}.csv"
+    sub.to_csv(path, index=False)
+    print(f"wrote {path}\n{sub.pred_rank.value_counts().reindex(E.RANKS).to_dict()}")
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("cmd", choices=["eval", "predict"])
+    ap.add_argument("--T", type=float, default=3)
+    a = ap.parse_args()
+    run_eval() if a.cmd == "eval" else run_predict(a.T)
