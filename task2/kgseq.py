@@ -21,7 +21,7 @@ from pathlib import Path
 
 import numpy as np
 
-T_MAX, N_RANK, C = 180, 10, 22
+T_MAX, N_RANK = 180, 10
 ADJ = math.exp(-1)
 TEMPS = (1, 2, 3, 4, 6, 8, 12, 16)
 
@@ -52,14 +52,15 @@ def per_turn(feat: np.ndarray, n_turns: np.ndarray) -> tuple[np.ndarray, np.ndar
     X = np.stack(ch, -1)
     X = np.concatenate([X, (~np.isnan(loss))[..., None], has_h[..., None]], -1)
     X = np.where(np.isnan(X) | ~valid[..., None], 0, X)
-    assert X.shape[-1] == C, X.shape
     return X.astype(np.float16), valid
 
 
-def pack(out: Path = Path("data/kg/kgseq.npz")):
+def pack(out: Path = Path("data/kg/kgseq.npz"), kg2: bool = False):
     import pandas as pd
 
+    from . import kgmodel
     from .kgmodel import SEQ, load_parts
+    kgmodel.USE_KG2 = kg2
     seq = np.load(SEQ)
     parts = {k: load_parts(k) for k in ("train", "val", "test")}
     rows = np.concatenate([parts[k][0] for k in parts])
@@ -110,7 +111,7 @@ def train(a):
     class KgNet(nn.Module):
         def __init__(self, d, layers, drop):
             super().__init__()
-            self.inp = nn.Sequential(nn.Linear(C, d), nn.GELU(), nn.Linear(d, d))
+            self.inp = nn.Sequential(nn.Linear(C_IN, d), nn.GELU(), nn.Linear(d, d))
             self.pos = nn.Embedding(T_MAX, d)
             self.side = nn.Embedding(2, d)
             self.hd = nn.Embedding(4, d)
@@ -134,6 +135,7 @@ def train(a):
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     d = dict(np.load(a.data))
+    C_IN = d["X"].shape[-1]
     dev = "cuda"
     X = torch.from_numpy(d["X"]).to(dev)
     n_t = torch.from_numpy(d["n_turns"].astype(np.int64)).clamp(min=1).to(dev)
@@ -222,5 +224,6 @@ if __name__ == "__main__":
     ap.add_argument("--crop", action="store_true")
     ap.add_argument("--use_val", action="store_true", help="also train on the analysed validation games")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--kg2", action="store_true", help="pack: add the extra human-SL profiles")
     a = ap.parse_args()
-    pack() if a.cmd == "pack" else train(a)
+    pack(Path("data/kg/kgseq2.npz") if a.kg2 else Path("data/kg/kgseq.npz"), a.kg2) if a.cmd == "pack" else train(a)

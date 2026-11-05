@@ -23,6 +23,8 @@ from . import evalkit as E
 from .baseline import OUT_DIR, PROBS_DIR, TEMPS, aggregate, validate
 
 KG_DIR = Path("data/kg")
+KG2_DIR = Path("data/kg2")  # extra human-SL profiles (kgfeat --human_only), same chunk names
+USE_KG2 = False
 SEQ = Path("data/seq/task2_seq.npz")
 SEQ_LOGP = Path("data/runs/r1/logp.npz")
 PHASES = ((0, 40), (40, 100), (100, 180))
@@ -33,7 +35,15 @@ def load_parts(kind: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     # "train" also picks up the later batches (chunk_train2_*)
     for f in sorted(glob.glob(str(KG_DIR / f"chunk_{kind}*_*.npz"))):
         z = np.load(f)
-        rows.append(z["rows"]), feat.append(z["feat"].astype(np.float32)), nt.append(z["n_turns"])
+        x = z["feat"].astype(np.float32)
+        if USE_KG2:  # append the extra human-SL columns; chunks without them are skipped
+            f2 = KG2_DIR / Path(f).name
+            if not f2.exists():
+                continue
+            z2 = np.load(f2)
+            assert (z2["rows"] == z["rows"]).all() and z2["feat"].shape[1] == x.shape[1], f2
+            x = np.concatenate([x, z2["feat"].astype(np.float32)], -1)
+        rows.append(z["rows"]), feat.append(x), nt.append(z["n_turns"])
     return np.concatenate(rows), np.concatenate(feat), np.concatenate(nt)
 
 
@@ -117,7 +127,7 @@ def run_eval():
     print(f"{len(vq)} questions; per-game acc {np.mean(logp.argmax(1) == gtruth):.3f}, "
           f"within1 {np.mean(np.abs(logp.argmax(1) - gtruth) <= 1):.3f}")
     PROBS_DIR.mkdir(parents=True, exist_ok=True)
-    np.savez(PROBS_DIR / "kg_val.npz", logp=logp.astype(np.float32), owner=owner, truth=truth, sizes=sizes, q=vq)
+    np.savez(PROBS_DIR / ("kg2_val.npz" if USE_KG2 else "kg_val.npz"), logp=logp.astype(np.float32), owner=owner, truth=truth, sizes=sizes, q=vq)
     for T in TEMPS:
         r = E.report(E.decide(aggregate(logp, owner, len(vq), T)), truth, sizes)
         print(f"T={T:>2}: " + " ".join(f"{k} {v:.3f}" for k, v in r.items()))
@@ -139,12 +149,12 @@ def run_predict(T: float, seq_w: float = 0.0):
         m = seq["group"][te_rows] == gid
         owner = seq["test_owner"][te_rows[m]]
         qids = list(dict.fromkeys(pd.read_csv(f"data/test/task2/long/queries_{split}.csv").player_id))
-        np.savez(PROBS_DIR / f"kg_{split}.npz", logp=lp_all[m].astype(np.float32), owner=owner)
+        np.savez(PROBS_DIR / f"{'kg2' if USE_KG2 else 'kg'}_{split}.npz", logp=lp_all[m].astype(np.float32), owner=owner)
         pred = E.decide(aggregate(lp_all[m], owner, len(qids), T))
         out += [(q, E.RANKS[p]) for q, p in zip(qids, pred)]
     sub = pd.DataFrame(out, columns=["question_id", "pred_rank"])
     validate(sub)
-    path = OUT_DIR / f"task2_kg_T{T:g}_w{seq_w:g}.csv"
+    path = OUT_DIR / f"task2_{'kg2' if USE_KG2 else 'kg'}_T{T:g}_w{seq_w:g}.csv"
     sub.to_csv(path, index=False)
     print(f"wrote {path}\n{sub.pred_rank.value_counts().reindex(E.RANKS).to_dict()}")
 
@@ -154,5 +164,7 @@ if __name__ == "__main__":
     ap.add_argument("cmd", choices=["eval", "predict"])
     ap.add_argument("--T", type=float, default=8)
     ap.add_argument("--seq_w", type=float, default=0.0, help="weight of the sequence model log-probs")
+    ap.add_argument("--kg2", action="store_true", help="add the extra human-SL profiles from data/kg2")
     a = ap.parse_args()
+    USE_KG2 = a.kg2
     run_eval() if a.cmd == "eval" else run_predict(a.T, a.seq_w)

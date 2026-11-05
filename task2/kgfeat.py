@@ -11,6 +11,9 @@ queried with 1 visit per position:
 Output (aligned with --rows): ``feat`` float16 [n, T, 4 + K] with columns
 [main_logp, main_top1, winrate, scoreLead, human_logp(profile_k)...] (NaN where not analysed),
 ``n_turns`` [n]. Rules: Japanese, komi 6.5 (HD<=1 games only).
+
+``--human_only --profiles rank_1d,rank_3d`` skips the main-net queries (already analysed) and writes
+only the human-SL columns for those profiles: ``feat`` [n, T, K].
 """
 from __future__ import annotations
 
@@ -48,13 +51,17 @@ def main():
     ap.add_argument("--cfg", default="kg_analysis.cfg")
     ap.add_argument("--model", default="b18.bin.gz")
     ap.add_argument("--human", default="human.bin.gz")
+    ap.add_argument("--profiles", default=",".join(PROFILES), help="comma-separated humanSLProfile names")
+    ap.add_argument("--human_only", action="store_true", help="skip the main-net queries")
     a = ap.parse_args()
+    profiles = a.profiles.split(",")
+    off = 0 if a.human_only else 4
     d = np.load(a.data)
     rows = np.load(a.rows)
     moves, black = d["moves"][rows], d["black"][rows]
-    T, K = a.max_turns, len(PROFILES)
+    T, K = a.max_turns, len(profiles)
     n_turns = np.minimum((moves != PAD).sum(1), T)
-    feat = np.full((len(rows), T, 4 + K), np.nan, np.float32)
+    feat = np.full((len(rows), T, off + K), np.nan, np.float32)
 
     proc = subprocess.Popen([a.katago, "analysis", "-config", a.cfg, "-model", a.model, "-human-model", a.human],
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(a.out + ".stderr", "w"),
@@ -68,11 +75,12 @@ def main():
         mv = [["B" if t % 2 == 0 else "W", gtp(moves[i, t])] for t in range(n)]
         base = {"moves": mv, "rules": "japanese", "komi": 6.5, "boardXSize": 19, "boardYSize": 19,
                 "maxVisits": 1, "includePolicy": True}
-        queries.append({**base, "id": f"{i}|m", "analyzeTurns": list(range(n))})
-        remaining[f"{i}|m"] = n
-        expected += n
+        if not a.human_only:
+            queries.append({**base, "id": f"{i}|m", "analyzeTurns": list(range(n))})
+            remaining[f"{i}|m"] = n
+            expected += n
         own = [t for t in range(n) if (t % 2 == 0) == bool(black[i])]
-        for k, p in enumerate(PROFILES):
+        for k, p in enumerate(profiles):
             queries.append({**base, "id": f"{i}|{k}", "analyzeTurns": own,
                             "overrideSettings": {"humanSLProfile": p}})
             remaining[f"{i}|{k}"] = len(own)
@@ -110,7 +118,7 @@ def main():
             feat[i, t, 2] = r["rootInfo"]["winrate"]
             feat[i, t, 3] = r["rootInfo"]["scoreLead"]
         else:
-            feat[i, t, 4 + int(kind)] = np.log(max(r["humanPolicy"][mv], EPS))
+            feat[i, t, off + int(kind)] = np.log(max(r["humanPolicy"][mv], EPS))
         if got % 50000 == 0 or (a.verbose and got % 2000 == 0):
             el = time.time() - t0
             print(f"{got}/{expected} evals, {got / el:.0f}/s, eta {(expected - got) / (got / el) / 60:.1f} min", flush=True)
