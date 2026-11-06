@@ -129,7 +129,7 @@ def _replay_one(moves, n, keep, board_out, move_out, p1_out, p2_out, turn_out):
     return j
 
 
-@njit(parallel=True, cache=True)
+@njit(parallel=True, cache=True, nogil=True)
 def _replay_all(moves, n_turns, keeps, board_out, move_out, p1_out, p2_out, turn_out):
     for g in prange(moves.shape[0]):
         _replay_one(moves[g], n_turns[g], keeps[g], board_out[g], move_out[g], p1_out[g], p2_out[g],
@@ -150,8 +150,14 @@ def choose_turns(n_turns: np.ndarray, black: np.ndarray, K: int, seed: int = 0) 
 
 def build(moves, black, K, seed=0):
     n_turns = (moves != PAD).sum(1).astype(np.int32)
-    keeps = choose_turns(n_turns, black, K, seed)
-    G = len(moves)
+    return build_keeps(moves, choose_turns(n_turns, black, K, seed))
+
+
+def build_keeps(moves, keeps):
+    """Positions at the given sorted turns per game (keeps [G, K]; turns past the end stay empty)."""
+    n_turns = (moves != PAD).sum(1).astype(np.int32)
+    keeps = np.ascontiguousarray(keeps, np.int32)
+    G, K = keeps.shape
     board = np.zeros((G, K, N * N), np.uint8)
     mv, p1, p2, tn = (np.zeros((G, K), np.int16) for _ in range(4))
     _replay_all(moves.astype(np.int16), n_turns, keeps, board, mv, p1, p2, tn)
