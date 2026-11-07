@@ -71,6 +71,33 @@ class SetNet(nn.Module):
         return self.head((h * m).sum(1) / m.sum(1))
 
 
+class SplitNet(nn.Module):
+    """Two DeepSets streams (target player's / opponent's features), each mean-pooled on its own,
+    then one head on both pooled vectors: the opponents differ game to game, so their stream averages
+    towards the player's rank, while the player's own stream carries a bias that does not."""
+
+    def __init__(self, cols, d=128, drop=0.3):
+        super().__init__()
+        self.cols = [torch.as_tensor(c) for c in cols]
+        self.encs = nn.ModuleList(nn.Sequential(nn.Linear(len(c), d), nn.GELU(), nn.LayerNorm(d), nn.Dropout(drop),
+                                                nn.Linear(d, d), nn.GELU(), nn.LayerNorm(d)) for c in cols)
+        self.head = nn.Sequential(nn.LayerNorm(d * len(cols)), nn.Dropout(drop), nn.Linear(d * len(cols), 10))
+
+    def forward(self, x, mask):
+        m = mask.unsqueeze(-1).float()
+        pooled = [(enc(x[..., c.to(x.device)]) * m).sum(1) / m.sum(1) for enc, c in zip(self.encs, self.cols)]
+        return self.head(torch.cat(pooled, -1))
+
+
+def stream_cols(n_raw):
+    """Raw columns: 0-2 base, 3-82 own rank-policy features, 83-162 opponent's, 163+ appended embeddings.
+    Prep doubles them (standardised block, then NaN flags), so each raw column j also maps to n_raw + j."""
+    base = [0, 1, 2]
+    own = base + list(range(3, 83)) + list(range(163, n_raw))
+    opp = base + list(range(83, 163))
+    return [np.array(c + [n_raw + j for j in c]) for c in (own, opp)]
+
+
 def pack(X, groups, n_max=20):
     out = np.zeros((len(groups), n_max, X.shape[1]), np.float32)
     mask = np.zeros((len(groups), n_max), bool)
@@ -96,6 +123,9 @@ def main():
     ap.add_argument("--noise", type=float, default=0.0, help="Gaussian noise (in sd units) on training inputs")
     ap.add_argument("--wd", type=float, default=0.01)
     ap.add_argument("--emb", default="", help="setemb.py output whose per-game embeddings are appended")
+    ap.add_argument("--stream", default="both", choices=["both", "own", "opp", "split"],
+                    help="own / opp: only the target player's / opponent's rank-policy features; "
+                         "split: separate pooled streams for the two (SplitNet)")
     ap.add_argument("--emb_only", action="store_true", help="drop the rank-policy features, keep base + embeddings")
     a = ap.parse_args()
     torch.manual_seed(a.seed)
@@ -107,6 +137,11 @@ def main():
         for k, ek in [("tr_X", "tr_E")] + [(f"{s}_X_f{f}", f"{s}_E_f{f}") for s in ("val", "te") for f in (0, 1)]:
             X = z[k][:, :3] if a.emb_only else z[k]
             z[k] = np.concatenate([X, e[ek]], 1)
+    if a.stream in ("own", "opp"):
+        keep = stream_cols(z["tr_X"].shape[1])[0 if a.stream == "own" else 1]
+        keep = keep[:len(keep) // 2]  # raw columns only (before Prep adds the NaN flags)
+        for k in [k for k in z if k.startswith(("tr_X", "val_X", "te_X"))]:
+            z[k] = z[k][:, keep]
     prep = Prep(z["tr_X"])
     Xtr = prep(z["tr_X"])
     ytr, key = z["tr_y"].astype(np.int64), z["tr_key"]
@@ -134,7 +169,10 @@ def main():
     vpack = [pack(prep(z[f"val_X_f{f}"]), vgroups) for f in (0, 1)]
     sub = np.load(a.subset)["q"] if a.subset else None
 
-    model = SetNet(Xtr.shape[1], a.d, a.layers, drop=a.drop).to(dev)
+    if a.stream == "split":
+        model = SplitNet(stream_cols(z["tr_X"].shape[1]), a.d, a.drop).to(dev)
+    else:
+        model = SetNet(Xtr.shape[1], a.d, a.layers, drop=a.drop).to(dev)
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.wd)
     total = a.epochs * a.steps
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, a.lr, total_steps=total, pct_start=0.05)
