@@ -25,7 +25,7 @@ from .baseline import OUT_DIR, PROBS_DIR, TEMPS, aggregate, validate
 KG_DIR = Path("data/kg")
 KG2_DIR = Path("data/kg2")  # extra human-SL profiles (kgfeat --human_only), same chunk names
 USE_KG2 = False
-POL = ""  # rankpolicy moves.npz: append its per-game features (task2.polfeat)
+POL = ""  # rankpolicy moves.npz (comma-separated for several): append their per-game features (task2.polfeat)
 SEQ = Path("data/seq/task2_seq.npz")
 SEQ_LOGP = Path("data/runs/r1/logp.npz")
 PHASES = ((0, 40), (40, 100), (100, 180))
@@ -99,7 +99,7 @@ def build(kind: str, seq) -> tuple[np.ndarray, np.ndarray]:
     X, _ = game_features(feat, nt, seq["black"][rows], seq["hd"][rows])
     if POL:
         from .polfeat import features
-        X = np.concatenate([X, features(POL, rows)], 1)
+        X = np.concatenate([X] + [features(p, rows) for p in POL.split(",")], 1)
     return rows, X
 
 
@@ -171,7 +171,7 @@ if __name__ == "__main__":
     ap.add_argument("--T", type=float, default=8)
     ap.add_argument("--seq_w", type=float, default=0.0, help="weight of the sequence model log-probs")
     ap.add_argument("--kg2", action="store_true", help="add the extra human-SL profiles from data/kg2")
-    ap.add_argument("--pol", default="", help="rankpolicy moves.npz whose features are appended")
+    ap.add_argument("--pol", default="", help="rankpolicy moves.npz (comma-separated) whose features are appended")
     ap.add_argument("--kg_w", type=float, default=1.0, help="weight of this model's own log-probs")
     ap.add_argument("--add", nargs="*", default=[], help="other models as path:weight (logp.npz with test_rows)")
     ap.add_argument("--name", default="", help="submission file name (task2_<name>.csv)")

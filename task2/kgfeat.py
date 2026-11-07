@@ -14,6 +14,9 @@ Output (aligned with --rows): ``feat`` float16 [n, T, 4 + K] with columns
 
 ``--human_only --profiles rank_1d,rank_3d`` skips the main-net queries (already analysed) and writes
 only the human-SL columns for those profiles: ``feat`` [n, T, K].
+
+``--visits 32 --t0 20 --profiles ""`` searches each main-net position with that many visits (turns
+t0 <= t < T only, NaN elsewhere) and skips the human-SL queries: ``feat`` [n, T, 4].
 """
 from __future__ import annotations
 
@@ -53,8 +56,10 @@ def main():
     ap.add_argument("--human", default="human.bin.gz")
     ap.add_argument("--profiles", default=",".join(PROFILES), help="comma-separated humanSLProfile names")
     ap.add_argument("--human_only", action="store_true", help="skip the main-net queries")
+    ap.add_argument("--visits", type=int, default=1, help="main-net search visits per position")
+    ap.add_argument("--t0", type=int, default=0, help="first main-net turn analysed")
     a = ap.parse_args()
-    profiles = a.profiles.split(",")
+    profiles = [p for p in a.profiles.split(",") if p]
     off = 0 if a.human_only else 4
     d = np.load(a.data)
     rows = np.load(a.rows)
@@ -75,10 +80,11 @@ def main():
         mv = [["B" if t % 2 == 0 else "W", gtp(moves[i, t])] for t in range(n)]
         base = {"moves": mv, "rules": "japanese", "komi": 6.5, "boardXSize": 19, "boardYSize": 19,
                 "maxVisits": 1, "includePolicy": True}
+        turns = list(range(min(a.t0, n - 1), n))
         if not a.human_only:
-            queries.append({**base, "id": f"{i}|m", "analyzeTurns": list(range(n))})
-            remaining[f"{i}|m"] = n
-            expected += n
+            queries.append({**base, "id": f"{i}|m", "analyzeTurns": turns, "maxVisits": a.visits})
+            remaining[f"{i}|m"] = len(turns)
+            expected += len(turns)
         own = [t for t in range(n) if (t % 2 == 0) == bool(black[i])]
         for k, p in enumerate(profiles):
             queries.append({**base, "id": f"{i}|{k}", "analyzeTurns": own,

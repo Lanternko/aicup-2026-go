@@ -122,7 +122,7 @@ def flat(arrs, valid=None):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["train", "score"])
+    ap.add_argument("cmd", choices=["train", "score", "embed"])
     ap.add_argument("--data", required=True)
     ap.add_argument("--exclude", default="", help="rows (npy) kept out of training and scored")
     ap.add_argument("--out", required=True)
@@ -176,6 +176,53 @@ def main():
 
     def to_dev(arrs):
         return [torch.from_numpy(np.ascontiguousarray(x)).to(dev) for x in arrs]
+
+    @torch.no_grad()
+    def move_embed(arrs, seg, n_seg, bs=2048):
+        """Per position [trunk global mean (ch), head hidden at the played point (ch)], summed per segment."""
+        model.eval()
+        board, mv, p1, p2, tn = arrs
+        ch = model.head[0].out_channels
+        S = torch.zeros(n_seg, 2 * ch, device=dev)
+        for i in range(0, len(mv), bs):
+            sl = slice(i, i + bs)
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                x = planes(board[sl], p1[sl], p2[sl], tn[sl]).contiguous(memory_format=torch.channels_last)
+                h = model.trunk(model.stem(x))
+                z = model.head[:3](h)
+            h, z = h.float(), z.float().flatten(2)
+            m = mv[sl].long()
+            zp = z.gather(2, m.clamp(max=360)[:, None, None].expand(-1, z.shape[1], 1))[..., 0]
+            zp = zp * (m < 361).float()[:, None]
+            S.index_add_(0, seg[sl], torch.cat([h.mean((2, 3)), zp], 1))
+        model.train()
+        return S
+
+    if a.cmd == "embed":  # per game: 2 sides (own, opp) x 2 phases (turn < 60, >= 60) x 2*ch means
+        model.load_state_dict(torch.load(out / "best.pt")["model"])
+        rows = np.unique(np.concatenate([excl, uval, test_rows]))
+        n_turns = (moves[rows] != BD.PAD).sum(1)
+        res = np.zeros((len(rows), 4, 2 * a.ch), np.float16)
+        t0 = time.time()
+        for i in range(0, len(rows), 2000):
+            r = rows[i:i + 2000]
+            L = int(n_turns[i:i + 2000].max())
+            keeps = np.tile(np.arange(L, dtype=np.int32), (len(r), 1))
+            valid = (keeps < n_turns[i:i + 2000, None]).reshape(-1)
+            arrs = to_dev(flat(BD.build_keeps(moves[r], keeps), valid))
+            g = torch.from_numpy(np.repeat(np.arange(len(r)), n_turns[i:i + 2000])).to(dev)
+            tn = arrs[4].long()
+            b = torch.from_numpy(black[r].astype(bool)).to(dev)[g]
+            own = (tn % 2 == 0) == b
+            seg = g * 4 + (~own).long() * 2 + (tn >= 60).long()
+            S = move_embed(arrs, seg, len(r) * 4)
+            cnt = torch.bincount(seg, minlength=len(r) * 4).float()[:, None]
+            res[i:i + len(r)] = (S / cnt.clamp(min=1)).view(len(r), 4, -1).cpu().numpy().astype(np.float16)
+            if i % 20000 == 0:
+                print(f"  embedded {i + len(r)}/{len(rows)} games {time.time() - t0:.0f}s", flush=True)
+        np.savez(out / "embed.npz", rows=rows, emb=res.reshape(len(rows), -1))
+        print(f"wrote {out / 'embed.npz'}: {res.shape} in {time.time() - t0:.0f}s", flush=True)
+        return
 
     if a.cmd == "score":
         model.load_state_dict(torch.load(out / "best.pt")["model"])
