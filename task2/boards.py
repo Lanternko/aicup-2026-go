@@ -136,21 +136,25 @@ def _replay_all(moves, n_turns, keeps, board_out, move_out, p1_out, p2_out, turn
                     turn_out[g])
 
 
-def choose_turns(n_turns: np.ndarray, black: np.ndarray, K: int, seed: int = 0) -> np.ndarray:
-    """K sorted turns per game among the target player's turns (with repeats if too few)."""
+def choose_turns(n_turns: np.ndarray, black: np.ndarray, K: int, seed: int = 0, side: str = "own") -> np.ndarray:
+    """K sorted turns per game among the target player's turns (side "own"), the opponent's ("opp")
+    or both ("all"), with repeats if too few."""
     rng = np.random.default_rng(seed)
     out = np.empty((len(n_turns), K), np.int32)
     for g in range(len(n_turns)):
-        own = np.arange(0 if black[g] else 1, n_turns[g], 2)
+        if side == "all":
+            own = np.arange(n_turns[g])
+        else:
+            own = np.arange(0 if bool(black[g]) == (side == "own") else 1, n_turns[g], 2)
         own = own[own < n_turns[g]]
         pick = rng.choice(own, K, replace=len(own) < K)
         out[g] = np.sort(pick)
     return out
 
 
-def build(moves, black, K, seed=0):
+def build(moves, black, K, seed=0, side="own"):
     n_turns = (moves != PAD).sum(1).astype(np.int32)
-    return build_keeps(moves, choose_turns(n_turns, black, K, seed))
+    return build_keeps(moves, choose_turns(n_turns, black, K, seed, side))
 
 
 def build_keeps(moves, keeps):

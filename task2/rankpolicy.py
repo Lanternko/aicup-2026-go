@@ -4,8 +4,9 @@
     python rankpolicy.py score --data task2_seq.npz --exclude kg_train_rows.npy --out runs/p1
 
 A ResNet trunk reads the position from the side to move's view and a head gives one move
-distribution per rank (10 x 362 logits). Training uses only the target player's moves, each
-through the head of that player's rank, with a random board symmetry per batch. Training games
+distribution per rank (10 x 362 logits). Training uses only the target player's moves (``--side
+opp``: only the opponent's, still through the head of the target player's rank -- matchmaking pairs
+similar ranks and the opponents differ game to game), each through the head of that player's rank, with a random board symmetry per batch. Training games
 are group 0 minus ``--exclude`` (the KataGo-feature model's training games, so the scores
 below are out-of-sample for it) and all validation/test players are unseen.
 
@@ -138,6 +139,8 @@ def main():
     ap.add_argument("--max_train", type=int, default=0)
     ap.add_argument("--max_steps", type=int, default=0, help="steps per epoch cap (smoke test)")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--side", default="own", choices=["own", "opp", "all"],
+                    help="whose moves train the policy (and score it during training); labels stay the target's rank")
     a = ap.parse_args()
     torch.manual_seed(a.seed)
     torch.backends.cudnn.benchmark = True
@@ -248,7 +251,7 @@ def main():
 
     print(f"train games {len(train_rows)}; val question games {len(uval)}", flush=True)
     t0 = time.time()
-    ev = BD.build(moves[uval], black[uval], a.eval_k, 12345)
+    ev = BD.build(moves[uval], black[uval], a.eval_k, 12345, a.side)
     ev = to_dev(flat(ev))
     ev_rank = torch.from_numpy(np.repeat(label[uval], a.eval_k).astype(np.int64)).to(dev)
     print(f"eval positions built in {time.time() - t0:.0f}s", flush=True)
@@ -273,7 +276,7 @@ def main():
     def prep(k):
         ep, j = jobs[k]
         r = perms[ep][j * a.chunk:(j + 1) * a.chunk]
-        arrs = flat(BD.build(moves[r], black[r], a.K, 1000 + a.seed * 100 + ep * 50 + j))
+        arrs = flat(BD.build(moves[r], black[r], a.K, 1000 + a.seed * 100 + ep * 50 + j, a.side))
         ready[k] = arrs + [np.repeat(r, a.K)]
 
     prep(0)
