@@ -89,10 +89,15 @@ class SplitNet(nn.Module):
         return self.head(torch.cat(pooled, -1))
 
 
-def stream_cols(n_raw, n_pol=1):
+def stream_cols(n_raw, n_pol=1, cols=None):
     """Raw columns: 0-2 base, then per rank policy 80 target-player features and 80 opponent's
     (policy k at 3 + 160k), then appended embeddings (own stream). Prep doubles the columns
     (standardised block, then NaN flags), so each raw column j also maps to n_raw + j."""
+    if cols is not None:  # explicit (setdata --extra): appended embeddings go to the own stream
+        own, opp = list(cols[0]), list(cols[1])
+        n_set = max(max(own), max(opp)) + 1
+        own += list(range(n_set, n_raw))
+        return [np.array(c + [n_raw + j for j in c]) for c in (own, opp)]
     base = [0, 1, 2]
     own, opp = list(base), list(base)
     for k in range(n_pol):
@@ -130,6 +135,8 @@ def main():
     ap.add_argument("--stream", default="both", choices=["both", "own", "opp", "split"],
                     help="own / opp: only the target player's / opponent's rank-policy features; "
                          "split: separate pooled streams for the two (SplitNet)")
+    ap.add_argument("--key_frac", type=float, default=1.0,
+                    help="train on this fraction of the (player, colour) groups of each rank (scaling curve)")
     ap.add_argument("--emb_only", action="store_true", help="drop the rank-policy features, keep base + embeddings")
     a = ap.parse_args()
     torch.manual_seed(a.seed)
@@ -137,13 +144,14 @@ def main():
     dev = "cuda"
     z = dict(np.load(a.data))
     n_pol = int(z.pop("n_pol", 1))
+    cols = (list(z.pop("own_cols")), list(z.pop("opp_cols"))) if "own_cols" in z else None
     if a.emb:
         e = np.load(a.emb)
         for k, ek in [("tr_X", "tr_E")] + [(f"{s}_X_f{f}", f"{s}_E_f{f}") for s in ("val", "te") for f in (0, 1)]:
             X = z[k][:, :3] if a.emb_only else z[k]
             z[k] = np.concatenate([X, e[ek]], 1)
     if a.stream in ("own", "opp"):
-        keep = stream_cols(z["tr_X"].shape[1], n_pol)[0 if a.stream == "own" else 1]
+        keep = stream_cols(z["tr_X"].shape[1], n_pol, cols)[0 if a.stream == "own" else 1]
         keep = keep[:len(keep) // 2]  # raw columns only (before Prep adds the NaN flags)
         for k in [k for k in z if k.startswith(("tr_X", "val_X", "te_X"))]:
             z[k] = z[k][:, keep]
@@ -156,6 +164,9 @@ def main():
     key_rank = np.zeros(len(cnt), int)
     key_rank[key[order]] = ytr[order]
     by_rank = [np.flatnonzero((key_rank == r) & (cnt >= 5)) for r in range(10)]
+    if a.key_frac < 1:  # training-pool scaling curve: keep a fraction of (player, colour) groups per rank
+        krng = np.random.default_rng(1000 + a.seed)
+        by_rank = [np.sort(krng.choice(k, max(1, round(a.key_frac * len(k))), replace=False)) for k in by_rank]
     print("keys per rank", [len(k) for k in by_rank], flush=True)
 
     def sample(B):
@@ -175,7 +186,7 @@ def main():
     sub = np.load(a.subset)["q"] if a.subset else None
 
     if a.stream == "split":
-        model = SplitNet(stream_cols(z["tr_X"].shape[1], n_pol), a.d, a.drop).to(dev)
+        model = SplitNet(stream_cols(z["tr_X"].shape[1], n_pol, cols), a.d, a.drop).to(dev)
     else:
         model = SetNet(Xtr.shape[1], a.d, a.layers, drop=a.drop).to(dev)
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.wd)

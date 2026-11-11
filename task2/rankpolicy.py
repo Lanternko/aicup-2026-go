@@ -141,6 +141,10 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--side", default="own", choices=["own", "opp", "all"],
                     help="whose moves train the policy (and score it during training); labels stay the target's rank")
+    ap.add_argument("--mmi", type=float, default=0.0,
+                    help="weight of the discriminative (MMI) loss: CE over ranks of each game's summed move log-liks")
+    ap.add_argument("--mmi_T", type=float, default=4.0, help="temperature on the summed log-liks in the MMI loss")
+    ap.add_argument("--init", default="", help="checkpoint (best.pt) to fine-tune from")
     a = ap.parse_args()
     torch.manual_seed(a.seed)
     torch.backends.cudnn.benchmark = True
@@ -160,6 +164,8 @@ def main():
     lab = torch.from_numpy(label.astype(np.int64)).to(dev)
     maps = sym_maps(dev)
     model = RankPolicy(a.ch, a.blocks).to(dev).to(memory_format=torch.channels_last)
+    if a.init and a.cmd == "train":
+        model.load_state_dict(torch.load(a.init, map_location=dev)["model"])
 
     @torch.no_grad()
     def move_logp(arrs, bs=2048):
@@ -290,10 +296,19 @@ def main():
         if th:
             th.start()
         perm = torch.randperm(len(mv), device=dev)
+        gb = a.bs // a.K  # MMI: whole games per batch (positions of a game are contiguous, K each)
+        gperm = torch.randperm(len(mv) // a.K, device=dev)
+        kar = torch.arange(a.K, device=dev)
         for i in range(steps_per_chunk):
-            p = perm[i * a.bs:(i + 1) * a.bs]
-            if len(p) < a.bs:
-                break
+            if a.mmi:
+                gp = gperm[i * gb:(i + 1) * gb]
+                if len(gp) < gb:
+                    break
+                p = (gp[:, None] * a.K + kar).flatten()
+            else:
+                p = perm[i * a.bs:(i + 1) * a.bs]
+                if len(p) < a.bs:
+                    break
             s = int(torch.randint(8, ()))
             with torch.autocast("cuda", dtype=torch.bfloat16):
                 x = sym_op(planes(board[p], p1[p], p2[p], tn[p]), s).contiguous(memory_format=torch.channels_last)
@@ -302,6 +317,10 @@ def main():
             logits = lg[torch.arange(len(p), device=dev), y].float()  # head of the player's rank
             tgt = maps[s][mv[p].long()]
             loss = F.cross_entropy(logits, tgt)
+            if a.mmi:
+                lp = F.log_softmax(lg.float(), -1).gather(2, tgt[:, None, None].expand(-1, N_RANK, 1))[..., 0]
+                gl = lp.view(gb, a.K, N_RANK).sum(1) / a.mmi_T
+                loss = loss + a.mmi * F.cross_entropy(gl, y.view(gb, a.K)[:, 0])
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
