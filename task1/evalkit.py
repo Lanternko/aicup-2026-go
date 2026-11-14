@@ -49,7 +49,14 @@ def _load_one(stem: Path, mask_fn=None) -> Games:
     heat = np.load(stem.parent / f"{stem.name}_heat.npz")
     keep = np.ones(len(df), bool) if mask_fn is None else mask_fn(df)
     meta_cols = [c for c in ("player_id", "game_id", "rank", "color", "hd") if c in df.columns]
-    return Games(df.loc[keep, meta_cols].reset_index(drop=True),
+    meta_cols += [c for c in df.columns if c.startswith("open")]  # opening tokens (own moves)
+    meta = df.loc[keep, meta_cols].reset_index(drop=True)
+    seq_path = stem.parent / f"{stem.name}_seq.npz"
+    if seq_path.exists():  # first moves of the game (common.moveseq), both colours
+        z = np.load(seq_path)
+        meta = pd.concat([meta, pd.DataFrame(z["seq"][keep], columns=[f"seq{i}" for i in range(z["seq"].shape[1])]),
+                          pd.DataFrame(z["col"][keep], columns=[f"col{i}" for i in range(z["col"].shape[1])])], axis=1)
+    return Games(meta,
                  df.loc[keep, SCALAR_NAMES].to_numpy(np.float32),
                  heat["heat_all"][keep], heat["heat_open"][keep])
 
