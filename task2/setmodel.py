@@ -72,20 +72,56 @@ class SetNet(nn.Module):
 
 
 class SplitNet(nn.Module):
-    """Two DeepSets streams (target player's / opponent's features), each mean-pooled on its own,
+    """Two DeepSets streams (target player's / opponent's features), each pooled on its own,
     then one head on both pooled vectors: the opponents differ game to game, so their stream averages
     towards the player's rank, while the player's own stream carries a bias that does not."""
 
-    def __init__(self, cols, d=128, drop=0.3):
+    def __init__(self, cols, d=128, drop=0.3, pool="mean"):
         super().__init__()
         self.cols = [torch.as_tensor(c) for c in cols]
+        self.pool = pool
         self.encs = nn.ModuleList(nn.Sequential(nn.Linear(len(c), d), nn.GELU(), nn.LayerNorm(d), nn.Dropout(drop),
                                                 nn.Linear(d, d), nn.GELU(), nn.LayerNorm(d)) for c in cols)
-        self.head = nn.Sequential(nn.LayerNorm(d * len(cols)), nn.Dropout(drop), nn.Linear(d * len(cols), 10))
+        if pool in ("att", "attmax", "tf1"):
+            self.atts = nn.ModuleList(nn.Sequential(nn.Linear(d, max(d // 2, 32)), nn.Tanh(), nn.Linear(max(d // 2, 32), 1))
+                                      for _ in cols)
+        elif pool == "mha4":
+            self.atts = nn.ModuleList(nn.Sequential(nn.Linear(d, max(d // 2, 32)), nn.Tanh(), nn.Linear(max(d // 2, 32), 4))
+                                      for _ in cols)
+            self.mha_proj = nn.ModuleList(nn.Sequential(nn.Linear(4 * d, d), nn.GELU(), nn.LayerNorm(d)) for _ in cols)
+        if pool == "tf1":
+            self.tfs = nn.ModuleList(
+                nn.TransformerEncoderLayer(d, 4, 2 * d, drop, activation="gelu", batch_first=True, norm_first=True)
+                for _ in cols)
+        mult = 2 if pool in ("att", "mha4", "tf1") else (3 if pool == "attmax" else 1)
+        self.head = nn.Sequential(nn.LayerNorm(d * mult * len(cols)), nn.Dropout(drop),
+                                  nn.Linear(d * mult * len(cols), 10))
 
     def forward(self, x, mask):
         m = mask.unsqueeze(-1).float()
-        pooled = [(enc(x[..., c.to(x.device)]) * m).sum(1) / m.sum(1) for enc, c in zip(self.encs, self.cols)]
+        msum = m.sum(1).clamp(min=1.0)
+        pooled = []
+        for i, (enc, c) in enumerate(zip(self.encs, self.cols)):
+            h = enc(x[..., c.to(x.device)])
+            if self.pool == "tf1":
+                h = self.tfs[i](h, src_key_padding_mask=~mask)
+            mu = (h * m).sum(1) / msum
+            if self.pool == "mean":
+                pooled.append(mu)
+            elif self.pool == "mha4":
+                a = self.atts[i](h).masked_fill(~mask.unsqueeze(-1), -1e4)  # [B, N, 4]
+                w = torch.softmax(a, 1)  # [B, N, 4]
+                ap = torch.einsum("bnk,bnd->bkd", w, h).reshape(h.shape[0], -1)
+                pooled.append(torch.cat([mu, self.mha_proj[i](ap)], -1))
+            else:
+                a = self.atts[i](h).squeeze(-1).masked_fill(~mask, -1e4)
+                w = torch.softmax(a, 1).unsqueeze(-1)
+                ap = (w * h).sum(1)
+                if self.pool in ("att", "tf1"):
+                    pooled.append(torch.cat([mu, ap], -1))
+                else:
+                    mx = h.masked_fill(~mask.unsqueeze(-1), -1e4).max(1).values
+                    pooled.append(torch.cat([mu, ap, mx], -1))
         return self.head(torch.cat(pooled, -1))
 
 
@@ -137,7 +173,21 @@ def main():
                          "split: separate pooled streams for the two (SplitNet)")
     ap.add_argument("--key_frac", type=float, default=1.0,
                     help="train on this fraction of the (player, colour) groups of each rank (scaling curve)")
+    ap.add_argument("--aug", default="", help="valaug.npz: validation games' label/key/player fold, to train on them")
+    ap.add_argument("--aug_fold", type=int, default=-1,
+                    help="with --aug: add the validation games of players NOT in this fold (0-4) to training; "
+                         "only this fold's questions are then clean validation. -1 = all validation players")
+    ap.add_argument("--allow_aug_oid", action="store_true", help="allow --aug together with --oid (only safe with --no_val oid)")
     ap.add_argument("--emb_only", action="store_true", help="drop the rank-policy features, keep base + embeddings")
+    ap.add_argument("--oid", default="", help="oppfeat.py output: per-game opponent-identification features; "
+                                              "with --stream split they are pooled as a stream of their own")
+    ap.add_argument("--oid_eval", default="", help="comma list of oppfeat.py files for validation (default: --oid)")
+    ap.add_argument("--oid_stream", default="third", choices=["third", "opp", "paired"],
+                    help="split: put --oid in own stream, opponent stream, or opp + 3rd joint PairedAnchorStream")
+    ap.add_argument("--oid_pool", default="mean", choices=["mean", "att", "attmax", "mha4", "tf1"],
+                    help="split: pooling over games per stream (mean, att, attmax, mha4, tf1)")
+    ap.add_argument("--loss", default="ce", choices=["ce", "sord", "expscore"],
+                    help="training loss: standard CE, SORD ordinal soft-label, or expected-score + CE hybrid")
     a = ap.parse_args()
     torch.manual_seed(a.seed)
     rng = np.random.default_rng(a.seed)
@@ -145,11 +195,44 @@ def main():
     z = dict(np.load(a.data))
     n_pol = int(z.pop("n_pol", 1))
     cols = (list(z.pop("own_cols")), list(z.pop("opp_cols"))) if "own_cols" in z else None
+    tr_sel = z.pop("tr_sel", None)  # setdata --common: positions of the kept rows in the full training order
     if a.emb:
         e = np.load(a.emb)
         for k, ek in [("tr_X", "tr_E")] + [(f"{s}_X_f{f}", f"{s}_E_f{f}") for s in ("val", "te") for f in (0, 1)]:
             X = z[k][:, :3] if a.emb_only else z[k]
-            z[k] = np.concatenate([X, e[ek]], 1)
+            E_ = e[ek][tr_sel] if (k == "tr_X" and tr_sel is not None) else e[ek]
+            z[k] = np.concatenate([X, E_], 1)
+    n_oid = 0
+    if a.oid:  # appended last, so the columns are the last n_oid raw ones
+        # several files (comma list): each training game takes its features from a random one (mixed class-keep
+        # rates); validation uses the first --oid_eval file for model selection, the others are scored at the end
+        es = [np.load(f) for f in a.oid.split(",")]
+        ev_names = a.oid_eval.split(",") if a.oid_eval else a.oid.split(",")
+        evs = [np.load(f) for f in ev_names]
+        n_oid = es[0]["tr_E"].shape[1]
+        trE = es[0]["tr_E"].copy()
+        pick = np.random.default_rng(900 + a.seed).integers(len(es), size=len(trE))
+        for i in range(1, len(es)):
+            trE[pick == i] = es[i]["tr_E"][pick == i]
+        val_alt = [(Path(n).stem, [np.concatenate([z[f"val_X_f{f}"], ev[f"val_E_f{f}"].astype(np.float16)], 1)
+                                   for f in (0, 1)]) for n, ev in zip(ev_names[1:], evs[1:])]
+        e = {"tr_E": trE, **{k: evs[0][k] for k in ("val_E_f0", "val_E_f1", "te_E_f0", "te_E_f1")}}
+        for k, ek in [("tr_X", "tr_E")] + [(f"{s}_X_f{f}", f"{s}_E_f{f}") for s in ("val", "te") for f in (0, 1)]:
+            E_ = e[ek][tr_sel] if (k == "tr_X" and tr_sel is not None) else e[ek]
+            z[k] = np.concatenate([z[k], E_.astype(z[k].dtype)], 1)
+    assert not (a.aug and a.oid and not a.allow_aug_oid), "--aug with --oid requires --allow_aug_oid (use --no_val oid only!)"
+    aug_eval_mask = None
+    if a.aug:  # validation players' games as extra training data (features are out-of-fold already)
+        g = np.load(a.aug)
+        sel = np.flatnonzero(g["fold"] != a.aug_fold)
+        if a.aug_fold >= 0 and "q_fold" in g.files:
+            aug_eval_mask = (g["q_fold"] == a.aug_fold)
+        pick = np.random.default_rng(500 + a.seed).random(len(sel)) < 0.5  # f0 or f1 view per game
+        Xa = np.where(pick[:, None], z["val_X_f0"][sel], z["val_X_f1"][sel])
+        z["tr_X"] = np.concatenate([z["tr_X"], Xa.astype(z["tr_X"].dtype)])
+        z["tr_y"] = np.concatenate([z["tr_y"], g["y"][sel].astype(z["tr_y"].dtype)])
+        z["tr_key"] = np.concatenate([z["tr_key"], g["key"][sel] + z["tr_key"].max() + 1])
+        print(f"--aug: +{len(sel)} validation games (held-out player fold {a.aug_fold})", flush=True)
     if a.stream in ("own", "opp"):
         keep = stream_cols(z["tr_X"].shape[1], n_pol, cols)[0 if a.stream == "own" else 1]
         keep = keep[:len(keep) // 2]  # raw columns only (before Prep adds the NaN flags)
@@ -186,7 +269,21 @@ def main():
     sub = np.load(a.subset)["q"] if a.subset else None
 
     if a.stream == "split":
-        model = SplitNet(stream_cols(z["tr_X"].shape[1], n_pol, cols), a.d, a.drop).to(dev)
+        n_raw = z["tr_X"].shape[1]
+        streams = stream_cols(n_raw, n_pol, cols)
+        if n_oid:  # stream_cols put the appended columns in the own stream: move them
+            oid = list(range(n_raw - n_oid, n_raw))
+            oid = np.array(oid + [n_raw + j for j in oid])
+            streams[0] = streams[0][~np.isin(streams[0], oid)]
+            if a.oid_stream == "opp":
+                streams[1] = np.concatenate([streams[1], oid])
+            elif a.oid_stream == "paired":
+                streams[1] = np.concatenate([streams[1], oid])
+                streams.append(np.arange(2 * n_raw))  # Stream 2: joint [own, opp, winlead, oid] BEFORE attention!
+            else:
+                streams.append(oid)
+            print("stream widths", [len(c) for c in streams], flush=True)
+        model = SplitNet(streams, a.d, a.drop, pool=a.oid_pool).to(dev)
     else:
         model = SetNet(Xtr.shape[1], a.d, a.layers, drop=a.drop).to(dev)
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.wd)
@@ -219,7 +316,19 @@ def main():
                 x[..., :h] += a.noise * rng.standard_normal(x[..., :h].shape, np.float32)
             logits = model(torch.from_numpy(x).to(dev), torch.from_numpy(m).to(dev))
             yt = torch.from_numpy(y).to(dev)
-            loss = F.cross_entropy(logits, yt)
+            if a.loss == "ce":
+                loss = F.cross_entropy(logits, yt)
+            elif a.loss == "sord":
+                # Ordinal soft targets: q(k|y) proportional to exp(-|k - y| * 1.5)
+                ks = torch.arange(10, device=dev, dtype=torch.float32)[None]
+                q = torch.softmax(-1.5 * (ks - yt[:, None].float()).abs(), dim=-1)
+                loss = -(q * F.log_softmax(logits, dim=-1)).sum(-1).mean()
+            else:  # expscore: 0.5 * CE + 0.5 * (-expected competition score)
+                p = F.softmax(logits, dim=-1)
+                ks = torch.arange(10, device=dev)[None]
+                dist = (ks - yt[:, None]).abs()
+                w_sc = torch.where(dist == 0, 1.0, torch.where(dist == 1, ADJ, 0.0))
+                loss = 0.5 * F.cross_entropy(logits, yt) + 0.5 * (1.0 - (p * w_sc).sum(-1)).mean()
             opt.zero_grad()
             loss.backward()
             opt.step()
@@ -235,10 +344,13 @@ def main():
                "by_size": {int(n): round(float(sc[z["val_sizes"] == n].mean()), 3) for n in SIZES}}
         if sub is not None:
             rec["sub_score"] = round(float(sc[sub].mean()), 4)
+        sel_sc = float(sc[aug_eval_mask].mean()) if aug_eval_mask is not None else rec["val_score"]
+        if aug_eval_mask is not None:
+            rec["oof_score"] = round(sel_sc, 4)
         print(json.dumps(rec), flush=True)
         log.append(rec)
-        if rec["val_score"] > best:
-            best = rec["val_score"]
+        if sel_sc > best:
+            best = sel_sc
             torch.save(model.state_dict(), out / "best.pt")
             best_val_lp = lp
     (out / "log.json").write_text(json.dumps({"args": vars(a), "log": log}, indent=1))
@@ -246,6 +358,9 @@ def main():
     model.load_state_dict(torch.load(out / "best.pt"))
     te_owner, te_group = z["te_owner"], z["te_group"]
     res = {"val_logp": best_val_lp.astype(np.float32)}
+    if a.oid:
+        for name, Xs in val_alt:
+            res[f"val_logp_{name}"] = predict([pack(prep(X), vgroups) for X in Xs]).astype(np.float32)
     for gid, name in ((2, "public"), (3, "private")):
         idx = np.flatnonzero(te_group == gid)
         groups = [idx[te_owner[idx] == q] for q in range(te_owner[idx].max() + 1)]

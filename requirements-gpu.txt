@@ -1,0 +1,10 @@
+numpy==2.4.3
+pandas==3.0.1
+scikit-learn==1.8.0
+scipy==1.17.1
+xgboost==3.2.0
+pyarrow==26.0.1
+numba==0.64.0
+# PyTorch 請依 CUDA 版本安裝，本專案使用 CUDA 12.8：
+#   pip install torch==2.10.0 --index-url https://download.pytorch.org/whl/cu128
+torch==2.10.0

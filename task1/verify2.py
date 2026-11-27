@@ -42,7 +42,7 @@ SEQ_NPZ = Path("data/seq/task1v2_seq.npz")
 class Emb:
     """Row lookup into embed2's emb.npz; Games carry their seq-npz row in meta['erow']."""
 
-    def __init__(self, path):  # "a.npz,b.npz" -> mean of the (normalised) embeddings on common rows
+    def __init__(self, path):  # "a.npz,b.npz" -> concatenated (normalised) embeddings on common rows
         parts = []
         for q in str(path).split(","):
             z = np.load(q)
@@ -52,7 +52,9 @@ class Emb:
         for r, _ in parts[1:]:
             rows = np.intersect1d(rows, r)
         self.rows = rows
-        self.emb = np.mean([e[np.searchsorted(r, rows)] for r, e in parts], axis=0)
+        # concatenate (not average): separately trained embedding spaces are not aligned; with unit-norm
+        # parts the cosine of the concatenation is the mean of the per-model cosines
+        self.emb = np.concatenate([e[np.searchsorted(r, rows)] for r, e in parts], axis=1) / np.sqrt(len(parts))
 
     def __call__(self, g: E.Games) -> np.ndarray:
         r = g.meta.erow.to_numpy()
@@ -118,7 +120,8 @@ def _onehot(T, n=362):
     return H
 
 
-def pair_features(f: E.Fold, vc: np.ndarray, vq: np.ndarray, emb: Emb | None = None, kg=None) -> np.ndarray:
+def pair_features(f: E.Fold, vc: np.ndarray, vq: np.ndarray, emb: Emb | None = None, kg=None,
+                  emb2: Emb | None = None) -> np.ndarray:
     """-> float32 [n_query_games, n_candidates, len(FEATS)]."""
     nc, owner = len(f.cand_ids), f.cand_owner
     pc = lambda L, how="max": _per_cand(np.asarray(L, np.float32), owner, nc, how)
@@ -173,7 +176,86 @@ def pair_features(f: E.Fold, vc: np.ndarray, vq: np.ndarray, emb: Emb | None = N
                                     - m ** 2, 0))
             d = np.abs(xq[:, None] - m[None, :])
             cols += [d, d / (sd[None, :] + 0.1 * xc.std())]
+    if REL and emb is not None and kg is not None:
+        cols += rel_features(f, owner, nc, same, n_same, H, Hmax, cols[len(FEATS)], K, cols[len(FEATS) + 4],
+                             cols[len(FEATS) + 7], ec, eq)
+    if emb2 is not None:  # consult 7: a separate block for the strongest embedding (seqagg) instead of 1/4 of a concat
+        ec2, eq2 = emb2(f.cand), emb2(f.query)
+        mu = ec2.mean(0)
+        hq, hc = _norm(eq2 - mu), _norm(ec2 - mu)
+        H2 = hq @ hc.T
+        H2max = pc(H2)
+        is_top = H2 >= H2max[:, owner] - 1e-7
+        e2mean = hq @ _norm(V._means(ec2 - mu, owner, nc)).T
+        cols += [e2mean, H2max, pc(H2, "mean"), np.maximum(pc(np.where(is_top, -2.0, H2)), -2.0)]
+        cols += _zrank(np.asarray(e2mean, np.float32)) + _zrank(np.asarray(H2max, np.float32))
+    if EMB3 is not None:  # second KataGo backbone (e.g. kgid_foxpol3) as its own verifier block
+        ec3, eq3 = EMB3(f.cand), EMB3(f.query)
+        mu = ec3.mean(0)
+        hq, hc = _norm(eq3 - mu), _norm(ec3 - mu)
+        H3 = hq @ hc.T
+        H3max = pc(H3)
+        is_top = H3 >= H3max[:, owner] - 1e-7
+        e3mean = hq @ _norm(V._means(ec3 - mu, owner, nc)).T
+        cols += [e3mean, H3max, pc(H3, "mean"), np.maximum(pc(np.where(is_top, -2.0, H3)), -2.0)]
+        cols += _zrank(np.asarray(e3mean, np.float32)) + _zrank(np.asarray(H3max, np.float32))
+    if JOS is not None:  # E-141: corner joseki decision points (task1.joseki.Jos)
+        cols += JOS.cols(f)
     return np.stack([np.broadcast_to(np.asarray(c, np.float32), Lmax.shape) for c in cols], -1)
+
+
+EMB3 = None  # set to Emb(...) to add a second backbone block (predict2 --emb3)
+JOS = None  # set to task1.joseki.Jos() to add the joseki block (predict2 --jos)
+REL = False  # Fable A/B (11-14): relative (rank among the 600), same-colour and question-level features
+# groups rel_features can add when REL; H1 (11-14, v3bdev, 0.628 base): rank +0.008 (4/4 folds),
+# same -0.003, scal -0.002, question -0.031 (one value per question, summed n times) -> default rank only
+REL_GROUPS = ("rank",)
+
+
+def _zrank(S):
+    """Per query row: z-score over candidates and the fraction of candidates scoring higher."""
+    z = (S - S.mean(1, keepdims=True)) / (S.std(1, keepdims=True) + 1e-6)
+    return [z, np.argsort(np.argsort(-S, 1), 1) / S.shape[1]]
+
+
+def rel_features(f, owner, nc, same, n_same, H, Hmax, ecos_mean, K, kcos_mean, dist, ec, eq):
+    pc = lambda L, how="max": _per_cand(np.asarray(L, np.float32), owner, nc, how)
+    cols, G = [], REL_GROUPS
+    if "rank" in G:
+        for S in (ecos_mean, Hmax, kcos_mean, -dist):
+            cols += _zrank(np.asarray(S, np.float32))
+    if "same" in G:
+        cols += [np.maximum(pc(np.where(same, H, -2.0)), -2.0), np.maximum(pc(np.where(same, K, -2.0)), -2.0),
+                 pc(np.where(same, H, 0.0), "sum") / np.maximum(n_same, 1)]
+    if "question" in G:
+        cols += _question_cols(f, owner, nc, ec, eq)
+    if "scal" in G:
+        cols += _scal_cols(f, owner, nc)
+    return cols
+
+
+def _question_cols(f, owner, nc, ec, eq):
+    nq = len(f.question_ids)  # question level: mean query embedding vs candidate mean, broadcast to the rows
+    mu = ec.mean(0)
+    Q = _norm(V._means(eq - mu, f.query_owner, nq)) @ _norm(V._means(ec - mu, owner, nc)).T
+    return [Q[f.query_owner]] + _zrank(Q[f.query_owner])
+
+
+def _scal_cols(f, owner, nc):
+    cols = []
+    from common.features import SCALAR_NAMES
+    ix = {k: SCALAR_NAMES.index(k) for k in ("n_total", "last_is_own", "stones_own_end", "stones_opp_end")}
+    sc, sq = f.cand.scal, f.query.scal  # what the 256-move embedding cannot see: game length, ending
+    cnt = np.bincount(owner, minlength=nc)
+    margin = lambda x: x[:, ix["stones_own_end"]] - x[:, ix["stones_opp_end"]]
+    for xc, xq in ((sc[:, ix["n_total"]], sq[:, ix["n_total"]]), (margin(sc), margin(sq))):
+        m = np.bincount(owner, weights=xc, minlength=nc) / cnt
+        sd = np.sqrt(np.maximum(np.bincount(owner, weights=xc ** 2, minlength=nc) / cnt - m ** 2, 0))
+        cols.append(np.abs(xq[:, None] - m[None, :]) / (sd[None, :] + 0.1 * xc.std() + 1e-6))
+    li = ix["last_is_own"]
+    lo = np.bincount(owner, weights=sc[:, li], minlength=nc) / cnt
+    cols.append(np.where(sq[:, li:li + 1] > 0.5, lo[None, :], 1 - lo[None, :]))
+    return cols
 
 
 def labels(f: E.Fold) -> np.ndarray:
@@ -200,11 +282,13 @@ def game_logits(clf, X):
     return clf.decision_function(X.reshape(-1, X.shape[-1])).reshape(X.shape[:2])
 
 
-def question_scores(f, logit, S_lda, tau, w_lda, S_emb=None, w_emb=0.0, tau_e=0.05):
+def question_scores(f, logit, S_lda, tau, w_lda, S_emb=None, w_emb=0.0, tau_e=0.05, per_n=False):
+    """per_n: the verifier logit is a sum over the question's games, so scale the embedding weight by that count."""
     out = np.zeros((len(f.question_ids), logit.shape[1]))
     np.add.at(out, f.query_owner, logit)
     if w_emb and S_emb is not None:
-        out = out + w_emb * log_softmax(S_emb, tau_e)
+        w = w_emb * np.bincount(f.query_owner, minlength=len(out))[:, None] if per_n else w_emb
+        out = out + w * log_softmax(S_emb, tau_e)
     return out + (w_lda * log_softmax(S_lda, tau) if w_lda else 0)
 
 
@@ -240,8 +324,8 @@ def setup():
     return model, sim, evals
 
 
-def featurize(model, folds, emb=None, kg=None):
-    return [pair_features(f, model(f.cand), model(f.query), emb, kg) for f in folds]
+def featurize(model, folds, emb=None, kg=None, emb2=None):
+    return [pair_features(f, model(f.cand), model(f.query), emb, kg, emb2) for f in folds]
 
 
 def run_eval(neg_per_pos=60, emb_path=None):
@@ -349,10 +433,14 @@ def load_kg():
     return KG()
 
 
-def run_predict2(out: str, emb_train: str, emb_test: str, n_sim=8, neg_per_pos=60, use_kg=False):
+def run_predict2(out: str, emb_train: str, emb_test: str, n_sim=8, neg_per_pos=60, use_kg=False,
+                 fuse: str = "", w_fuse: float = 0.0, tau_fuse: float = 0.05, emb2: str = "", per_n=False, n_avg=1,
+                 o2o_tau=0.0, o2o_min_games=1):
     """Verifier trained on sims of both eval folds with emb_train (eval players unseen by it); test scored
     with emb_test (e.g. an embedding trained on every training player)."""
     et, es = Emb(emb_train), Emb(emb_test)
+    ef = Emb(fuse) if fuse and w_fuse else None  # question-level fusion: + w * log_softmax(S_fuse / tau)
+    e2 = Emb(emb2) if emb2 else None  # consult 7: separate verifier block (same embedding for sims and test)
     kg = load_kg() if use_kg else None
     g = V.load_train()
     g.meta["erow"] = np.arange(len(g.meta))
@@ -368,14 +456,29 @@ def run_predict2(out: str, emb_train: str, emb_test: str, n_sim=8, neg_per_pos=6
         gf = g.take(np.flatnonzero(g.meta.player_id.isin(set(frac[frac == 1].index)).to_numpy()))
         sims = [E.build_fold(gf, V.make_split(gf, seed=6000 + k, n_folds=1)["folds"][0]) for k in range(2 * n_sim)]
         print(f"KataGo: sims from {int((frac == 1).sum())} kfl0-scored eval players", flush=True)
-    rng = np.random.default_rng(0)
-    parts = [sample_pairs(X, labels(s), neg_per_pos, rng) for X, s in zip(featurize(model, sims, et, kg), sims)]
-    clf = fit_hgb(np.concatenate([p[0] for p in parts]), np.concatenate([p[1] for p in parts]))
+    Xs = featurize(model, sims, et, kg, e2)
+    clfs = []  # E-130: n_avg HGBs (pair-sampling rng k, random_state k), logits averaged like hgbfix; k=0 is the old single model
+    for k in range(n_avg):
+        rng = np.random.default_rng(k)
+        parts = [sample_pairs(X, labels(s), neg_per_pos, rng) for X, s in zip(Xs, sims)]
+        clfs.append(fit_hgb(np.concatenate([p[0] for p in parts]), np.concatenate([p[1] for p in parts]), seed=k))
     rows, dump = [], {}
     for sp in ("public", "private"):
         f = test_fold2(sp)
-        S = question_scores(f, game_logits(clf, pair_features(f, model(f.cand), model(f.query), es, kg)), None, 0.1, 0)
+        Xt = pair_features(f, model(f.cand), model(f.query), es, kg, e2)
+        S = question_scores(f, sum(game_logits(c, Xt) for c in clfs) / len(clfs), None, 0.1, 0,
+                            S_emb=emb_scores(f, ef) if ef is not None else None, w_emb=w_fuse, tau_e=tau_fuse, per_n=per_n)
         dump[sp] = S
+        if o2o_tau:  # E-133 / consult 10: Sinkhorn with dummy rows; o2o_min_games=2 leaves 1-game questions untouched
+            from .onetoone import sink
+            assert S.shape[0] < S.shape[1], S.shape
+            m = f.sizes >= o2o_min_games
+            S_new = S.astype(np.float64).copy()
+            S_new[m] = sink(S_new[m], o2o_tau, 0)
+            changed = int((S_new[m].argmax(1) != S[m].argmax(1)).sum())
+            print(sp, f"o2o (min_games={o2o_min_games}, n={int(m.sum())}): changed {changed} top-1", flush=True)
+            S = S_new
+            dump[sp + "_o2o"] = S
         top = E.top5(S)
         print(sp, "distinct top-1", len(set(top[:, 0])), "of", len(top), flush=True)
         rows += [[q] + [f.cand_ids[i] for i in t] for q, t in zip(f.question_ids, top)]
@@ -420,11 +523,28 @@ if __name__ == "__main__":
     ap.add_argument("--emb_train", help="predict2: embedding for the eval-player sims")
     ap.add_argument("--kg", action="store_true", help="evalx/predict2: add KataGo rank-policy features (task1.kgf1)")
     ap.add_argument("--w_emb", type=float, default=0.0)
+    ap.add_argument("--rel", action="store_true", help="predict2: add relative (rank among candidates) features")
+    ap.add_argument("--fuse", default="", help="predict2: test-side embedding fused at question level (e.g. kgidf)")
+    ap.add_argument("--w_fuse", type=float, default=0.0)
+    ap.add_argument("--tau_fuse", type=float, default=0.05)
+    ap.add_argument("--emb2", default="", help="predict2: own verifier feature block for this embedding (seqagg)")
+    ap.add_argument("--emb3", default="", help="predict2: separate verifier feature block for a second backbone")
+    ap.add_argument("--per_n", action="store_true", help="predict2: fusion weight x number of query games")
+    ap.add_argument("--o2o_tau", type=float, default=0.0, help="predict2: one-to-one Sinkhorn temperature (E-133: 0.5; 0 = off)")
+    ap.add_argument("--o2o_min_games", type=int, default=1, help="predict2: apply o2o only to questions with >= this many games (consult 10: 2)")
+    ap.add_argument("--jos", action="store_true", help="predict2: add the corner joseki block (E-141)")
+    ap.add_argument("--n_avg", type=int, default=1, help="predict2: average this many HGB seeds (E-130: 5)")
     a = ap.parse_args()
     if a.cmd == "evalx":
         run_evalx(a.emb, use_kg=a.kg)
     elif a.cmd == "predict2":
-        run_predict2(a.out, a.emb_train, a.emb, use_kg=a.kg)
+        REL = a.rel
+        if a.emb3:
+            EMB3 = Emb(a.emb3)
+        if a.jos:
+            from .joseki import Jos
+            JOS = Jos()
+        run_predict2(a.out, a.emb_train, a.emb, use_kg=a.kg, fuse=a.fuse, w_fuse=a.w_fuse, tau_fuse=a.tau_fuse, emb2=a.emb2, per_n=a.per_n, n_avg=a.n_avg, o2o_tau=a.o2o_tau, o2o_min_games=a.o2o_min_games)
     elif a.cmd == "eval":
         run_eval(emb_path=a.emb)
     else:

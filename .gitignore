@@ -8,3 +8,8 @@ __pycache__/
 *.ckpt
 submissions/
 .env
+runs/
+logs/
+*.bak_*
+*.npz
+*.npy

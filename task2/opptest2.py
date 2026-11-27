@@ -54,9 +54,19 @@ def apply(T, w):
     np.add.at(A, owner[gm], T[lev[gm], mr[gm]])
     return L + w * A
 def sc(LL, m): return E.score(E.decide(np.exp(LL[m])), truth[m]).mean()
+import os; BAL = os.environ.get("BAL") == "1"
+def balance(LL, it=200):
+    """Sinkhorn: rescale question posteriors so every rank gets the same total mass (test ranks are uniform)."""
+    Q = np.exp(LL - LL.max(1, keepdims=True)); Q /= Q.sum(1, keepdims=True)
+    for _ in range(it):
+        Q /= Q.sum(0, keepdims=True); Q /= Q.sum(1, keepdims=True)
+    return np.log(Q)
 T = table(np.ones(len(qs), bool)); W = 0.3
-print("val all-data score base", sc(L, np.ones(len(qs), bool)).round(4), "with opp (in-sample table)", sc(apply(T, W), np.ones(len(qs), bool)).round(4))
+print("val all-data score base", sc(L, np.ones(len(qs), bool)).round(4), "with opp (in-sample table)", sc(apply(T, W), np.ones(len(qs), bool)).round(4),
+      "balanced", sc(balance(L), np.ones(len(qs), bool)).round(4), "opp+balanced", sc(balance(apply(T, W)), np.ones(len(qs), bool)).round(4))
 idx_all = index(np.ones(len(own), bool))
+SAVE = os.environ.get("OPP_SAVE") == "1"  # write data/task2_probs/<BASE>_opp_{val,public,private}.npz (before BAL)
+if SAVE: np.savez(f"data/task2_probs/{BASE}_opp_val.npz", logp=apply(T, W))
 rows_out = []; changed = 0
 for sp in ("public", "private"):
     d = pd.read_parquet(FD / f"opp_{sp}.parquet")
@@ -64,9 +74,12 @@ for sp in ("public", "private"):
     pos = {q: i for i, q in enumerate(qids)}; ow = d.player_id.map(pos).to_numpy()
     lv, m = matches(idx_all, d[oc].to_numpy(), d.color.to_numpy())
     A = np.zeros_like(Lt); gm = lv >= 0; np.add.at(A, ow[gm], T[lv[gm], m[gm]])
-    p0 = E.decide(np.exp(Lt)); p1 = E.decide(np.exp(Lt + W * A)); changed += (p0 != p1).sum()
+    p0 = E.decide(np.exp(Lt)); L1 = Lt + W * A
+    if SAVE: np.savez(f"data/task2_probs/{BASE}_opp_{sp}.npz", logp=L1, qids=np.array(qids))
+    L1 = balance(L1) if BAL else L1; p1 = E.decide(np.exp(L1)); changed += (p0 != p1).sum()
     print(sp, "games matched", gm.mean().round(3), "changed", (p0 != p1).sum())
+    print(sp, "pred counts", np.bincount(p1, minlength=10))
     rows_out += list(zip(qids, [E.RANKS[i] for i in p1]))
 sub = pd.DataFrame(rows_out, columns=["question_id", "pred_rank"])
 from task2.baseline import validate; validate(sub)
-import os; sub.to_csv(os.environ.get("OPP_OUT", f"data/submissions/{BASE}_opp.csv"), index=False); print("wrote, total changed", changed)
+sub.to_csv(os.environ.get("OPP_OUT", f"data/submissions/{BASE}_opp.csv"), index=False); print("wrote, total changed", changed)

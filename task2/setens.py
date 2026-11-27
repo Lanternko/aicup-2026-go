@@ -1,6 +1,6 @@
 """Average several set-model runs (``setmodel.py`` pred.npz) and write a Task 2 submission.
 
-    python -m task2.setens data/runs/set/st_splitemb_s*/pred.npz --name task2_setsplit10
+    python -m task2.setens data/runs/set/st_splitemb_s*/pred.npz --name t2_16_<改動>   # 命名規則見 data/submissions/README.md
 
 Log-probs are averaged per question (geometric mean of the runs, renormalised); the decision is the
 expected-score argmax. Prints the validation score of every run and of the average (the 4000

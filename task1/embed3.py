@@ -27,8 +27,9 @@ RANK_W = np.exp(-np.arange(5))
 
 
 class Encoder(nn.Module):
-    def __init__(self, seq_len=256, d=256, layers=6, heads=8, ff=1024, out=256, drop=0.1):
+    def __init__(self, seq_len=256, d=256, layers=6, heads=8, ff=1024, out=256, drop=0.1, pool="all"):
         super().__init__()
+        self.pool = pool  # "all": mean over every move token; "own": only the row player's moves
         self.tok = nn.Embedding(N_TOK, d, padding_idx=PAD)
         self.pos = nn.Embedding(seq_len, d)
         self.hd = nn.Embedding(2, d)
@@ -49,7 +50,10 @@ class Encoder(nn.Module):
         L = kg.float().clamp(min=-15) / 5
         h = h + self.kgp(torch.cat([L, L - L.mean(-1, keepdim=True)], -1)) * (~pad).unsqueeze(-1)
         h = self.norm(self.enc(h, src_key_padding_mask=pad))
-        keep = (~pad).unsqueeze(-1).float()
+        keep = ~pad
+        if self.pool == "own":  # opponent moves stay as context but are not pooled
+            keep = keep & (parity == own[:, None])
+        keep = keep.unsqueeze(-1).float()
         h = (h * keep).sum(1) / keep.sum(1).clamp(min=1)
         return F.normalize(self.head(h), dim=-1)
 
@@ -125,7 +129,10 @@ def main():
     ap.add_argument("--use_cand", action="store_true",
                     help="also train on candidate games (eval folds unless --use_eval, and the added test set)")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--pool", choices=["all", "own"], default="all", help="pool every move or only own moves")
     ap.add_argument("--exclude_rows", help="npy of seq rows never used for training (held-out dev players)")
+    ap.add_argument("--flip_own", action="store_true",
+                    help="with --ckpt: embed every row as if the opponent were the row player (opponent-side embedding)")
     ap.add_argument("--ckpt", help="skip training: embed eval/test/scored half-B rows with this best.pt")
     a = ap.parse_args()
     torch.manual_seed(a.seed)
@@ -181,12 +188,12 @@ def main():
     print(f"train games {len(train_rows)} classes {n_classes}; eval rows {len(eval_rows)}; test rows {len(test_rows)}",
           flush=True)
 
-    model = Encoder(a.seq, a.d, a.layers, a.d // 32, a.d * 4).to(dev)
+    model = Encoder(a.seq, a.d, a.layers, a.d // 32, a.d * 4, pool=a.pool).to(dev)
     if a.ckpt:  # embed only: eval + test + every KataGo-scored half-B row with an existing model
         ck = torch.load(a.ckpt)
         model.load_state_dict(ck["model"])
         rows = np.concatenate([eval_rows, test_rows])
-        emb = embed_rows(model, moves, hd, own, kgs, rows)
+        emb = embed_rows(model, moves, hd, 1 - own if a.flip_own else own, kgs, rows)
         np.savez_compressed(out / "emb.npz", rows=rows, emb=emb.astype(np.float16), epoch=ck["epoch"])
         print(f"embedded {len(rows)} rows with {a.ckpt} (epoch {ck['epoch']}); wrote {out / 'emb.npz'}", flush=True)
         return
